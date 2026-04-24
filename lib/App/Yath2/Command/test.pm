@@ -152,6 +152,13 @@ sub run {
     # Unsubscribe before finish so the harness can tidy its registry.
     eval { $spawn->unsubscribe; 1 };
 
+    # Drop the streamer explicitly: it holds a reference to $spawn,
+    # which is what keeps the IPC handle (and its AtomicPipe client)
+    # alive. Without this, the client's pre_disconnect_hook fires
+    # later during run()'s scope teardown -- AFTER remove_tree has
+    # already nuked the workdir, making the fifo unlink warn.
+    undef $streamer;
+
     unless ($final || $service_gone) {
         # Deadline exceeded. Do NOT call $spawn->status or
         # $spawn->terminate here -- both go through sync_request
