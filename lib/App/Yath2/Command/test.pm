@@ -111,6 +111,7 @@ sub run {
     my $streamer = App::Yath2::Streamer->new(
         handle => $spawn,
         run    => $run_id,
+        log    => "$workdir/logs",
     );
 
     my $final;
