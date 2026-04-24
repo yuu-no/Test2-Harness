@@ -23,6 +23,7 @@ use Test2::Harness2::TestFile();
 use Test2::Harness2::Resource::JobCount();
 use App::Yath2::LogArchive();
 use App::Yath2::LogArchive::Format qw/default_writer_format/;
+use App::Yath2::Streamer();
 
 use Getopt::Yath;
 include_options(
@@ -87,10 +88,11 @@ sub run {
         unless $queued->{ok};
     my $run_id = $queued->{run_id};
 
-    # Poll the harness's run_results handler until the run completes.
-    # The handler returns state => 'running' while there is still work
-    # in the queue and state => 'complete' with the aggregate pass
-    # verdict once run_state_update has observed the final mutation.
+    # Stream events synthesized from the harness's IPC state updates
+    # (plus any general events its loggers record) and print them as
+    # JSON lines to stdout. The actual exit verdict still comes from
+    # run_results -- used as the exit_if gate so the stream drains
+    # fully before we stop.
     #
     # Bounded deadline (default 15 min, override via YATH_TEST_TIMEOUT):
     # without a cap, an unresponsive harness would spin the loop until
@@ -106,26 +108,48 @@ sub run {
     # is an expected end-of-life race; any other error propagates.
     my $service_gone_re = qr/peer .* went away|is not a valid message recipient/;
 
+    my $streamer = App::Yath2::Streamer->new(
+        handle => $spawn,
+        run    => $run_id,
+    );
+
     my $final;
     my $service_gone;
-    while (time < $deadline) {
-        my $resp = eval { $spawn->run_results(run_id => $run_id) };
-        my $err  = $@;
-        if (!defined $resp) {
-            die $err unless $err =~ $service_gone_re;
-            $service_gone = 1;
-            last;
-        }
-        die "run_results rejected: " . ($resp->{error} // '(no error)') . "\n"
-            unless $resp->{ok};
-
-        if (($resp->{state} // '') eq 'complete') {
-            $final = $resp;
-            last;
-        }
-
-        sleep(0.05);
+    my $ok = eval {
+        $streamer->stream(
+            callback => sub {
+                my ($event) = @_;
+                print $event->as_json, "\n";
+            },
+            exit_if => sub {
+                return 1 if time >= $deadline;
+                my $resp = eval { $spawn->run_results(run_id => $run_id) };
+                my $err  = $@;
+                if (!defined $resp) {
+                    if ($err =~ $service_gone_re) {
+                        $service_gone = 1;
+                        return 1;
+                    }
+                    die $err;
+                }
+                return 0 unless ref($resp) eq 'HASH' && $resp->{ok};
+                if (($resp->{state} // '') eq 'complete') {
+                    $final //= $resp;
+                    return 1;
+                }
+                return 0;
+            },
+        );
+        1;
+    };
+    my $stream_err = $@;
+    unless ($ok) {
+        die $stream_err unless $stream_err =~ $service_gone_re;
+        $service_gone = 1;
     }
+
+    # Unsubscribe before finish so the harness can tidy its registry.
+    eval { $spawn->unsubscribe; 1 };
 
     unless ($final || $service_gone) {
         # Deadline exceeded. Do NOT call $spawn->status or
